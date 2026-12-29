@@ -11,9 +11,17 @@ lido por Antigravity, Cursor, Claude Code e afins.
 
 ## 0. COMECE AQUI — onde o trabalho parou
 
-Última sessão: **2026-12-29 17:05 BRT = 2026-12-29 20:05 UTC** (merge e deploy da Etapa 10 na `main`, commit `0da8efd`, e verificação em produção via MCP/HTTP). Pasta oficial do projeto: `~/Downloads/Projetos/Theosphere 2026` (movida para fora de `~/Desktop` porque os arquivos `dataless` do iCloud deixavam `npm run build` acima de 15 min; na pasta nova, `npm run verificar` + `static-checks` + frontend `tsc`+`vitest` rodaram em 53 s). 25ª migração (`20261202230000_drop_bible_verse_text_fts_idx`) aplicada em produção às `20:04:49 UTC` (`rolled_back_at: null`). Verificação pós-deploy: banco `1.573.498.003` bytes (`1501 MB`, delta `+8.192` bytes vs pré-deploy), índices `hnsw` `89.522.176` bytes (`85 MB`, delta `0`), `/api/v1/health` HTTP 200 (`360 ms`), `/api/v1/health/ai` HTTP 200 `ok` (`222 ms`), `/api/v1/search/verses?q=graca%20e%20paz&translation=NVA&limit=5` HTTP 200 com `5/5` resultados contendo "graça", `meta.vectorArm = "ok"`, `5.753 ms` (`vectorMs: 5510` cache frio, `keywordMs: 256`, `fusionMs: 1`), smoke `8/8`. Vercel `dpl_55HCB79g7wp9BUGbzT6PUxEpysMG` (`READY` em `frontend-v2-lake.vercel.app`); CI (`3m3s`) e Security Audit (`1m41s`) verdes; ingestão diária permanece `disabled_manually`.
+Última sessão: **2026-12-29 17:59 BRT = 2026-12-29 20:59 UTC** (merge e deploy de `perf/latencia-vetorial-1-ida` na `main`, commit `b3f19b0`: busca vetorial em 1 ida ao banco + timing separado `embedMs`/`dbMs`/`embedCache`/`vectorPath`).
 
-- **Backend:** 648 testes passando (65 specs Jest), lint 0, typecheck 0, static-checks 0.
+- **Configuração de banco:** `ALTER DATABASE postgres SET hnsw.ef_search = 200` aplicado em `2026-12-29 20:33 UTC` (reversão: `ALTER DATABASE postgres RESET hnsw.ef_search;`).
+- **Caminho de 1 ida com fallback:** `BinaryVectorPathExecutor` em `SearchService` e `LibraryService` lê `current_setting('hnsw.ef_search', true) AS ef_search_effective` na própria consulta; se vier `< efSearch`, nulo, inválido ou com 0 linhas (ou `HNSW_EF_SEARCH > 200`), descarta e cai no caminho seguro `$transaction` + `SET LOCAL`.
+- **Medição antes × depois em produção (`NVA`, 5 consultas novas com sufixo aleatório):**
+  - Frio (`limit=5`, `embedCache: "miss"`): `vectorMs` mediano caiu de **1.936 ms** para **1.413 ms** (`-27,0%`), sendo `embedMs` mediano **157 ms** e `dbMs` mediano **1.277 ms** (leitura fria do TOAST de 765 MB + rede); `curlMs` mediano caiu de **2.368 ms** para **1.624 ms**.
+  - Embedding em cache (`limit=6`, `embedCache: "l1"`): `vectorMs` mediano caiu de **643 ms** para **262 ms** (`-59,3%`), sendo `dbMs` mediano **262 ms**; `10/10` buscas em produção foram por `vectorPath: "single"` (`0` fallbacks).
+- **Causa da latência base:** Render em Ohio (`backend/render.yaml`) ↔ Supabase em `sa-east-1` (`~130 ms` por ida e volta; antes eram 4 idas na `$transaction` vs 1 ida agora).
+- **Verificações:** Vercel `dpl_FPprVYVj8n1Se6kZoYn28TuyoCZu` (`READY` em `frontend-v2-lake.vercel.app`), `CI` (`2m42s`) e `Security Audit` (`1m28s`) verdes; `/api/v1/health` HTTP 200, `/api/v1/health/ai` HTTP 200 `ok`, smoke `node backend/scripts/smoke-teste-producao.mjs` `8/8` ok.
+
+- **Backend:** 657 testes passando (65 specs Jest), lint 0, typecheck 0, static-checks 0.
 - **Frontend:** 73 testes passando (10 specs Vitest), lint 0 erros, typecheck 0 (`tsc --noEmit`).
 - **Produção frontend:** `https://frontend-v2-lake.vercel.app` (Vercel conectada ao Git: push na `main` publica).
 - **Backend Render:** `https://theosphere.onrender.com`, deploy automático pela `main` **funcionando**. ⚠️ O backend NÃO tem `setGlobalPrefix`: cada controller declara `api/v1/...` (só o health também). Sonde sempre com `/api/v1/<rota>` e um método que a rota aceita — sondar `GET` numa rota `POST` dá 404 e já gerou um falso diagnóstico de "Render parado".
@@ -92,7 +100,7 @@ lido por Antigravity, Cursor, Claude Code e afins.
 - **D6:** Definição do público prioritário (pastoral/homilético vs seminarista/acadêmico) para ordenação de entregas da Fase 2.
 - **Decisão A:** Resolvida na Etapa 9 (2026-11-17/18): theo_unaccent e índice GIN de 18 MB; ver CHANGELOG.
 - **Decisão C (Nova):** Instalação e governança de extensões no PostgreSQL Supabase (a solução dispensou extensão, mas a governança continua em aberto).
-- **Pendência conhecida de latência:** Latência com cache frio (cerca de 2,5 a 3,5 s na primeira consulta vetorial aleatória após período ocioso), causada pela leitura de páginas fora do buffer cache do Supabase Nano (~2,7 ms por página lida de disco), estabilizando para 10–20 ms no banco a quente; resposta completa soma cerca de 0,5 s do Gemini.
+- **Pendência conhecida de latência:** Com o caminho de 1 ida (`ALTER DATABASE postgres SET hnsw.ef_search = 200`), o piso a quente em produção caiu de **643 ms** para **262 ms** em `vectorMs` (`~130 ms` × 2 idas ou ~260 ms com pooler/rede Render Ohio ↔ Supabase `sa-east-1`; localmente em SP é **31 ms**). O `embedMs` no Render ficou em **157 ms** (mediana). Na primeira busca fria de termos novos (`embedCache: "miss"`), a mediana de `dbMs` em produção ainda é **1.277 ms** (mediana `vectorMs: 1.413 ms`) por causa das leituras aleatórias no TOAST da coluna `embedding` (`765 MB` > `224 MB` de `shared_buffers` e `512 MB` de RAM do Nano) durante a reordenação dos `P = 200` candidatos com `<=>`. O índice compacto `BibleVerse_embedding_bq_hnsw_idx` (`68 MB`) já opera com `99,97%` de hit ratio. Próxima alavanca opcional (depende de medição de recall e decisão do dono): reduzir `VECTOR_RERANK_CANDIDATES` (`P`).
 
 ---
 
