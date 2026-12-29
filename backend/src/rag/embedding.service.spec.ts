@@ -238,4 +238,36 @@ describe('EmbeddingService (T0.2 Vector Space Separation)', () => {
       );
     });
   });
+
+  describe('cacheSource em createEmbedding (miss / l1 / l2)', () => {
+    it('retorna cacheSource="miss" na chamada ao Gemini, "l1" na leitura do Map e "l2" na leitura do Redis', async () => {
+      const mockVector = new Array(768).fill(0.58 / Math.sqrt(768));
+      const mockEmbedContent = jest.fn().mockResolvedValue({
+        embeddings: [{ values: mockVector }],
+      });
+      (service as any).genAI = {
+        models: { embedContent: mockEmbedContent },
+      };
+
+      const first = await service.createEmbedding('graça e paz');
+      expect(first.cacheSource).toBe('miss');
+      expect(mockEmbedContent).toHaveBeenCalledTimes(1);
+
+      const second = await service.createEmbedding('graça e paz');
+      expect(second.cacheSource).toBe('l1');
+      expect(mockEmbedContent).toHaveBeenCalledTimes(1);
+
+      // Limpa L1 e simula hit no Redis (L2)
+      (service as any).embeddingCache.clear();
+      (service as any).redis = {
+        status: 'ready',
+        get: jest.fn().mockResolvedValue(JSON.stringify(mockVector)),
+        setex: jest.fn().mockResolvedValue('OK'),
+      };
+
+      const third = await service.createEmbedding('graça e paz');
+      expect(third.cacheSource).toBe('l2');
+      expect(mockEmbedContent).toHaveBeenCalledTimes(1);
+    });
+  });
 });

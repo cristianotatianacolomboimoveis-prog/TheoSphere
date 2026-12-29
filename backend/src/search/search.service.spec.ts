@@ -3,6 +3,7 @@ import { SearchService, computeEfSearch } from './search.service';
 import {
   EmbeddingService,
   EmbeddingUnavailableError,
+  EmbeddingResult,
 } from '../rag/embedding.service';
 import { PrismaService } from '../prisma.service';
 
@@ -70,6 +71,17 @@ describe('SearchService', () => {
     });
   });
 
+  const vectorRow = (id = 'v1', ef: unknown = '200') => ({
+    id,
+    bookId: 1,
+    chapter: 1,
+    verse: 1,
+    translation: 'BLIVRE',
+    text: 'No princípio...',
+    distance: 0.05,
+    ...(ef !== undefined ? { ef_search_effective: ef } : {}),
+  });
+
   /**
    * Drive the public method with synthetic retriever output by mocking
    * $queryRaw call-by-call. The first $queryRaw is vector, the second
@@ -90,6 +102,7 @@ describe('SearchService', () => {
       translation: 'KJV',
       text: v.text,
       distance: v.distance,
+      ef_search_effective: '200',
     }));
     const keywordRows = kw.map((k) => ({
       id: k.id,
@@ -312,10 +325,41 @@ describe('SearchService', () => {
       expect(
         (parsed as unknown as { vectorStatus?: string }).vectorStatus,
       ).toBeUndefined();
+      expect(parsed.embedMs).toBeUndefined();
+      expect(parsed.dbMs).toBeUndefined();
+      expect(parsed.embedCache).toBeUndefined();
+      expect(parsed.vectorPath).toBeUndefined();
       // Acessível diretamente no objeto vivo:
       expect((out as unknown as { vectorStatus: string }).vectorStatus).toBe(
         'ok',
       );
+      expect(JSON.stringify(out)).not.toContain('vectorStatus');
+      expect(JSON.stringify(out)).not.toContain('ef_search_effective');
+    });
+
+    it('expõe embedMs, dbMs, embedCache e vectorPath como propriedades não-enumeráveis', async () => {
+      embeddings.createEmbedding.mockResolvedValue(
+        new EmbeddingResult(
+          new Array(768).fill(0.1),
+          'gemini',
+          'gemini-embedding-001',
+          768,
+          'l1',
+        ),
+      );
+      prisma.$queryRaw.mockImplementation((strings: TemplateStringsArray) => {
+        const sql = strings.join(' ');
+        if (sql.includes('to_tsvector')) return Promise.resolve([]);
+        return Promise.resolve([vectorRow('V1', '200')]);
+      });
+
+      const out = (await service.hybridSearchVerses('graça e paz')) as any;
+      expect(typeof out.embedMs).toBe('number');
+      expect(typeof out.dbMs).toBe('number');
+      expect(out.embedCache).toBe('l1');
+      expect(out.vectorPath).toBe('single');
+      expect(JSON.stringify(out)).not.toContain('embedCache');
+      expect(JSON.stringify(out)).not.toContain('vectorPath');
     });
 
     it('anexa timing por braço (vectorMs, keywordMs, fusionMs, retrieversMs) — não-enumerável', async () => {
@@ -504,46 +548,162 @@ describe('SearchService', () => {
     });
 
     describe('vectorSearch modes and fallback', () => {
-      it('no modo binary, executa transação com SET LOCAL hnsw.ef_search e binary_quantize', async () => {
+      it('no modo binary com ef_search_effective="200", executa em 1 ida sem $transaction e remove ef_search_effective', async () => {
         process.env.VECTOR_INDEX_MODE = 'binary';
         process.env.VECTOR_RERANK_CANDIDATES = '200';
 
         embeddings.createEmbedding.mockResolvedValue(new Array(768).fill(0.1));
-        prisma.$queryRaw
-          .mockResolvedValueOnce([
+        prisma.$queryRaw.mockImplementation((strings: TemplateStringsArray) => {
+          const sql = strings.join(' ');
+          if (sql.includes('to_tsvector')) return Promise.resolve([]);
+          return Promise.resolve([vectorRow('v1', '200')]);
+        });
+
+        const results = (await service.hybridSearchVerses(
+          'criação dos céus',
+        )) as any;
+
+        expect(prisma.$transaction).not.toHaveBeenCalled();
+        expect(prisma.$executeRawUnsafe).not.toHaveBeenCalled();
+        const vectorCalls = prisma.$queryRaw.mock.calls.filter((call: any) =>
+          (call[0].strings || call[0]).join(' ').includes('binary_quantize'),
+        );
+        expect(vectorCalls).toHaveLength(1);
+        const queryText = (vectorCalls[0][0].strings || vectorCalls[0][0]).join(
+          ' ',
+        );
+        expect(queryText).toContain(
+          'binary_quantize(embedding)::bit(768) <~> binary_quantize(',
+        );
+        expect(queryText).toContain(
+          "current_setting('hnsw.ef_search', true) AS ef_search_effective",
+        );
+        expect(results).toHaveLength(1);
+        expect(results.vectorPath).toBe('single');
+        expect(
+          Object.prototype.hasOwnProperty.call(
+            results[0],
+            'ef_search_effective',
+          ),
+        ).toBe(false);
+      });
+
+      it.each([
+        ['ef_search_effective="40"', '40'],
+        ['ef_search_effective=null', null],
+        ['ef_search_effective="abc"', 'abc'],
+      ])(
+        'no modo binary, se o caminho rápido devolver %s, descarta e cai no fallback ($transaction + SET LOCAL)',
+        async (_label, efValue) => {
+          process.env.VECTOR_INDEX_MODE = 'binary';
+          process.env.VECTOR_RERANK_CANDIDATES = '200';
+
+          embeddings.createEmbedding.mockResolvedValue(
+            new Array(768).fill(0.1),
+          );
+          prisma.$queryRaw.mockImplementation(
+            (strings: TemplateStringsArray) => {
+              const sql = strings.join(' ');
+              if (sql.includes('to_tsvector')) return Promise.resolve([]);
+              if (sql.includes('ef_search_effective')) {
+                return Promise.resolve([vectorRow('stale-ignored', efValue)]);
+              }
+              return Promise.resolve([
+                {
+                  id: 'v-fallback',
+                  bookId: 1,
+                  chapter: 1,
+                  verse: 1,
+                  translation: 'BLIVRE',
+                  text: 'Resultado do fallback',
+                  distance: 0.04,
+                },
+              ]);
+            },
+          );
+
+          const results = (await service.hybridSearchVerses(
+            `fallback-${String(efValue)}`,
+          )) as any;
+
+          expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+          expect(prisma.$executeRawUnsafe).toHaveBeenCalledWith(
+            expect.stringContaining('SET LOCAL hnsw.ef_search = 200'),
+          );
+          expect(results).toHaveLength(1);
+          expect(results[0].id).toBe('v-fallback');
+          expect(results.vectorPath).toBe('fallback');
+        },
+      );
+
+      it('no modo binary, se o caminho rápido devolver 0 linhas, cai no fallback ($transaction + SET LOCAL)', async () => {
+        process.env.VECTOR_INDEX_MODE = 'binary';
+        process.env.VECTOR_RERANK_CANDIDATES = '200';
+
+        embeddings.createEmbedding.mockResolvedValue(new Array(768).fill(0.1));
+        prisma.$queryRaw.mockImplementation((strings: TemplateStringsArray) => {
+          const sql = strings.join(' ');
+          if (sql.includes('to_tsvector')) return Promise.resolve([]);
+          if (sql.includes('ef_search_effective')) return Promise.resolve([]);
+          return Promise.resolve([
             {
-              id: 'v1',
+              id: 'v-zero-fallback',
               bookId: 1,
               chapter: 1,
               verse: 1,
               translation: 'BLIVRE',
-              text: 'No princípio...',
+              text: 'Fallback 0 linhas',
               distance: 0.05,
             },
-          ])
-          .mockResolvedValueOnce([]); // keyword search
+          ]);
+        });
 
-        const results = await service.hybridSearchVerses('criação dos céus');
+        const results = (await service.hybridSearchVerses(
+          'zero linhas fast path',
+        )) as any;
 
-        expect(prisma.$transaction).toHaveBeenCalled();
+        expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+        expect(results[0].id).toBe('v-zero-fallback');
+        expect(results.vectorPath).toBe('fallback');
+      });
+
+      it('com HNSW_EF_SEARCH=400 (> 200), vai direto ao caminho atual ($transaction + SET LOCAL) sem tentar 1 ida', async () => {
+        process.env.VECTOR_INDEX_MODE = 'binary';
+        process.env.VECTOR_RERANK_CANDIDATES = '200';
+        process.env.HNSW_EF_SEARCH = '400';
+
+        embeddings.createEmbedding.mockResolvedValue(new Array(768).fill(0.1));
+        prisma.$queryRaw.mockImplementation((strings: TemplateStringsArray) => {
+          const sql = strings.join(' ');
+          if (sql.includes('to_tsvector')) return Promise.resolve([]);
+          return Promise.resolve([
+            {
+              id: 'v-400',
+              bookId: 1,
+              chapter: 1,
+              verse: 1,
+              translation: 'BLIVRE',
+              text: 'Override 400',
+              distance: 0.03,
+            },
+          ]);
+        });
+
+        const results = (await service.hybridSearchVerses(
+          'override ef 400',
+        )) as any;
+
+        expect(prisma.$transaction).toHaveBeenCalledTimes(1);
         expect(prisma.$executeRawUnsafe).toHaveBeenCalledWith(
-          expect.stringContaining('SET LOCAL hnsw.ef_search = 200'),
+          expect.stringContaining('SET LOCAL hnsw.ef_search = 400'),
         );
-        const vectorQueryCall = prisma.$queryRaw.mock.calls.find(
-          (call: any) => {
-            const text = (call[0].strings || call[0]).join(' ');
-            return text.includes('embedding');
-          },
+        const fastCalls = prisma.$queryRaw.mock.calls.filter((call: any) =>
+          (call[0].strings || call[0])
+            .join(' ')
+            .includes('ef_search_effective'),
         );
-        expect(vectorQueryCall).toBeDefined();
-        const queryText = (
-          vectorQueryCall[0].strings || vectorQueryCall[0]
-        ).join(' ');
-        expect(queryText).toContain(
-          'binary_quantize(embedding)::bit(768) <~> binary_quantize(',
-        );
-        expect(queryText).toContain('<~>');
-        expect(results).toHaveLength(1);
+        expect(fastCalls).toHaveLength(0);
+        expect(results.vectorPath).toBe('fallback');
       });
 
       it('no modo binary, o SQL inclui WHERE embedding IS NOT NULL para casar com o índice parcial', async () => {
@@ -551,19 +711,11 @@ describe('SearchService', () => {
         process.env.VECTOR_RERANK_CANDIDATES = '200';
 
         embeddings.createEmbedding.mockResolvedValue(new Array(768).fill(0.1));
-        prisma.$queryRaw
-          .mockResolvedValueOnce([
-            {
-              id: 'v1',
-              bookId: 43,
-              chapter: 3,
-              verse: 16,
-              translation: 'BLIVRE',
-              text: 'Porque Deus amou o mundo...',
-              distance: 0.1,
-            },
-          ])
-          .mockResolvedValueOnce([]); // keyword search
+        prisma.$queryRaw.mockImplementation((strings: TemplateStringsArray) => {
+          const sql = strings.join(' ');
+          if (sql.includes('to_tsvector')) return Promise.resolve([]);
+          return Promise.resolve([vectorRow('v1', '200')]);
+        });
 
         await service.hybridSearchVerses('teste indice parcial');
 
@@ -580,14 +732,12 @@ describe('SearchService', () => {
         expect(queryText).toContain('WHERE embedding IS NOT NULL');
       });
 
-      it('no modo binary, passa { timeout: 15000, maxWait: 5000 } ao $transaction (padrão do Prisma é 5 s)', async () => {
+      it('no modo binary, passa { timeout: 15000, maxWait: 5000 } ao $transaction no fallback (padrão do Prisma é 5 s)', async () => {
         process.env.VECTOR_INDEX_MODE = 'binary';
         process.env.VECTOR_RERANK_CANDIDATES = '200';
 
         embeddings.createEmbedding.mockResolvedValue(new Array(768).fill(0.1));
-        prisma.$queryRaw
-          .mockResolvedValueOnce([]) // vector search
-          .mockResolvedValueOnce([]); // keyword search
+        prisma.$queryRaw.mockResolvedValue([]);
 
         await service.hybridSearchVerses('timeout da transação binária');
 
@@ -603,9 +753,7 @@ describe('SearchService', () => {
         process.env.VECTOR_RERANK_CANDIDATES = '50';
 
         embeddings.createEmbedding.mockResolvedValue(new Array(768).fill(0.1));
-        prisma.$queryRaw
-          .mockResolvedValueOnce([]) // vector search
-          .mockResolvedValueOnce([]); // keyword search
+        prisma.$queryRaw.mockResolvedValue([]);
 
         // poolSize 100 maior que baseP 50
         await service.hybridSearchVerses('salvação eterna', { poolSize: 100 });
@@ -639,30 +787,36 @@ describe('SearchService', () => {
         prisma.$transaction.mockRejectedValueOnce(
           new Error('relation or operator <~> does not exist'),
         );
-        // Keyword search tem sucesso
-        prisma.$queryRaw.mockResolvedValueOnce([
-          {
-            id: 'v2',
-            bookId: 43,
-            chapter: 1,
-            verse: 1,
-            translation: 'BLIVRE',
-            text: 'No princípio era o Verbo...',
-            rank: 0.9,
-          },
-        ]);
+        // Caminho rápido devolve [] -> aciona fallback ($transaction), enquanto keyword retorna v2
+        prisma.$queryRaw.mockImplementation((strings: TemplateStringsArray) => {
+          const sql = strings.join(' ');
+          if (sql.includes('to_tsvector')) {
+            return Promise.resolve([
+              {
+                id: 'v2',
+                bookId: 43,
+                chapter: 1,
+                verse: 1,
+                translation: 'BLIVRE',
+                text: 'No princípio era o Verbo...',
+                rank: 0.9,
+              },
+            ]);
+          }
+          return Promise.resolve([]);
+        });
 
         const results = await service.hybridSearchVerses('verbo divino');
 
         expect(prisma.$transaction).toHaveBeenCalled();
-        // fullVectorSearch NÃO foi chamada: nenhum $queryRaw com <=>
-        const rawCallsWithCosine = prisma.$queryRaw.mock.calls.filter(
+        // fullVectorSearch NÃO foi chamada: nenhum $queryRaw sem binary_quantize e com <=>
+        const rawCallsWithFullCosine = prisma.$queryRaw.mock.calls.filter(
           (call: any) => {
             const text = (call[0].strings || call[0] || '').join?.(' ') ?? '';
-            return text.includes('<=>');
+            return text.includes('<=>') && !text.includes('binary_quantize');
           },
         );
-        expect(rawCallsWithCosine).toHaveLength(0);
+        expect(rawCallsWithFullCosine).toHaveLength(0);
         // Retornou os resultados de keyword
         expect(results).toHaveLength(1);
         expect(results[0].id).toBe('v2');
@@ -690,7 +844,7 @@ describe('SearchService', () => {
           };
           return cb(fakeTx);
         });
-        prisma.$queryRaw.mockResolvedValueOnce([]); // keyword search
+        prisma.$queryRaw.mockResolvedValue([]); // caminho rápido 0 linhas + keyword search
 
         const results = await service.hybridSearchVerses('amor');
 
@@ -760,20 +914,23 @@ describe('SearchService', () => {
 
     it('keywordSearch (via hybridSearchVerses) gera SQL com public.theo_unaccent no WHERE, no ts_rank e na consulta', async () => {
       embeddings.createEmbedding.mockResolvedValue(new Array(768).fill(0.1));
-      // Simula retorno do banco: 1 hit vetorial, 1 hit de palavra
-      prisma.$queryRaw
-        .mockResolvedValueOnce([]) // vector search (candidatos ou fallback)
-        .mockResolvedValueOnce([
-          {
-            id: 'v_kw_1',
-            bookId: 45,
-            chapter: 1,
-            verse: 7,
-            translation: 'NVA',
-            text: 'Graça e paz a vós...',
-            rank: 0.85,
-          },
-        ]);
+      prisma.$queryRaw.mockImplementation((strings: TemplateStringsArray) => {
+        const sql = strings.join(' ');
+        if (sql.includes('plainto_tsquery')) {
+          return Promise.resolve([
+            {
+              id: 'v_kw_1',
+              bookId: 45,
+              chapter: 1,
+              verse: 7,
+              translation: 'NVA',
+              text: 'Graça e paz a vós...',
+              rank: 0.85,
+            },
+          ]);
+        }
+        return Promise.resolve([]);
+      });
 
       const hits = await service.hybridSearchVerses('graça e paz', {
         translation: 'NVA',
@@ -876,17 +1033,23 @@ describe('SearchService', () => {
 
     it('regressão de controle em inglês: preserva termos ASCII em keywordSearch e advancedSearch', async () => {
       embeddings.createEmbedding.mockResolvedValue(new Array(768).fill(0.1));
-      prisma.$queryRaw.mockResolvedValueOnce([]).mockResolvedValueOnce([
-        {
-          id: 'v_kjv_1',
-          bookId: 45,
-          chapter: 1,
-          verse: 7,
-          translation: 'KJV',
-          text: 'Grace to you and peace...',
-          rank: 0.88,
-        },
-      ]);
+      prisma.$queryRaw.mockImplementation((strings: TemplateStringsArray) => {
+        const sql = strings.join(' ');
+        if (sql.includes('plainto_tsquery')) {
+          return Promise.resolve([
+            {
+              id: 'v_kjv_1',
+              bookId: 45,
+              chapter: 1,
+              verse: 7,
+              translation: 'KJV',
+              text: 'Grace to you and peace...',
+              rank: 0.88,
+            },
+          ]);
+        }
+        return Promise.resolve([]);
+      });
 
       const hits = await service.hybridSearchVerses('grace and peace', {
         translation: 'KJV',

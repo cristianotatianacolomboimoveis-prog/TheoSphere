@@ -284,5 +284,64 @@ describe('LibraryService (Etapa 3 - LIBRARY_VECTOR_SOURCE)', () => {
       expect(hits).toHaveLength(1);
       expect(hits[0].content).toBe('Fallback do ResourceChunk...');
     });
+
+    it('no modo binary com ef_search_effective="200", executa em 1 ida sem $transaction e remove ef_search_effective', async () => {
+      process.env.LIBRARY_VECTOR_SOURCE = 'resource_chunk';
+      process.env.VECTOR_INDEX_MODE = 'binary';
+      process.env.VECTOR_RERANK_CANDIDATES = '200';
+
+      prisma.$queryRaw.mockImplementation(async (queryParam: any) => {
+        const sql = (queryParam.strings || queryParam).join(' ');
+        if (sql.includes('ef_search_effective')) {
+          return [
+            {
+              text: 'Trecho em 1 ida',
+              title: 'Confissões',
+              author: 'Agostinho',
+              slug: 'confissoes',
+              chunkIndex: 1,
+              distance: 0.08,
+              ef_search_effective: '200',
+            },
+          ];
+        }
+        return [];
+      });
+
+      const hits = await service.searchResourceChunksVector('graça', 10);
+
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(hits).toHaveLength(1);
+      expect(hits[0].text).toBe('Trecho em 1 ida');
+      expect(
+        Object.prototype.hasOwnProperty.call(hits[0], 'ef_search_effective'),
+      ).toBe(false);
+    });
+
+    it('no modo binary com HNSW_EF_SEARCH=400, vai direto para $transaction + SET LOCAL', async () => {
+      process.env.LIBRARY_VECTOR_SOURCE = 'resource_chunk';
+      process.env.VECTOR_INDEX_MODE = 'binary';
+      process.env.VECTOR_RERANK_CANDIDATES = '200';
+      process.env.HNSW_EF_SEARCH = '400';
+
+      prisma.$queryRaw.mockResolvedValue([
+        {
+          text: 'Trecho 400',
+          title: 'Confissões',
+          author: 'Agostinho',
+          slug: 'confissoes',
+          chunkIndex: 2,
+          distance: 0.09,
+        },
+      ]);
+
+      const hits = await service.searchResourceChunksVector('misericórdia', 10);
+
+      expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+      expect(prisma.$executeRawUnsafe).toHaveBeenCalledWith(
+        expect.stringContaining('SET LOCAL hnsw.ef_search = 400'),
+      );
+      expect(hits).toHaveLength(1);
+    });
   });
 });

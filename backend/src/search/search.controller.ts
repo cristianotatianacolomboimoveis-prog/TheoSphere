@@ -41,6 +41,10 @@ export class SearchController {
     const d = data as unknown as {
       vectorStatus?: string;
       vectorMs?: number;
+      embedMs?: number | null;
+      dbMs?: number | null;
+      embedCache?: string | null;
+      vectorPath?: string | null;
       keywordMs?: number;
       fusionMs?: number;
       retrieversMs?: number;
@@ -53,6 +57,10 @@ export class SearchController {
         vectorArm: d.vectorStatus || 'ok',
         timing: {
           vectorMs: d.vectorMs ?? null,
+          embedMs: d.embedMs ?? null,
+          dbMs: d.dbMs ?? null,
+          embedCache: d.embedCache ?? null,
+          vectorPath: d.vectorPath ?? null,
           keywordMs: d.keywordMs ?? null,
           fusionMs: d.fusionMs ?? null,
           retrieversMs: d.retrieversMs ?? null,

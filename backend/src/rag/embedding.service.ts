@@ -14,12 +14,15 @@ export class EmbeddingUnavailableError extends Error {
   }
 }
 
+export type EmbedCacheSource = 'l1' | 'l2' | 'miss';
+
 export class EmbeddingResult {
   constructor(
     public readonly vector: number[],
     public readonly provider: 'gemini' | 'openai' | 'local-hash',
     public readonly model: string,
     public readonly dimensions: number = 768,
+    public readonly cacheSource?: EmbedCacheSource,
   ) {}
 
   toJSON(): number[] {
@@ -214,12 +217,14 @@ export class EmbeddingService implements OnModuleDestroy {
     return `emb:${provider}:${model}:${dim}:${hash}`;
   }
 
-  private async readCache(normalized: string): Promise<number[] | null> {
+  private async readCache(
+    normalized: string,
+  ): Promise<{ embedding: number[]; source: 'l1' | 'l2' } | null> {
     const key = this.cacheKey(normalized);
     // L1
     const l1 = this.embeddingCache.get(key);
     if (l1 && Date.now() - l1.timestamp < this.L1_TTL_MS) {
-      return l1.embedding;
+      return { embedding: l1.embedding, source: 'l1' };
     }
     // L2
     if (this.redis && this.redis.status === 'ready') {
@@ -228,7 +233,7 @@ export class EmbeddingService implements OnModuleDestroy {
         if (raw) {
           const parsed = JSON.parse(raw) as number[];
           this.setL1(key, parsed);
-          return parsed;
+          return { embedding: parsed, source: 'l2' };
         }
       } catch (err) {
         this.logger.warn(`L2 read failed: ${(err as Error).message}`);
@@ -332,12 +337,13 @@ export class EmbeddingService implements OnModuleDestroy {
     const cached = await this.readCache(normalized);
     if (cached) {
       try {
-        assertGeminiVectorNorm(cached, 'vetor lido do cache');
+        assertGeminiVectorNorm(cached.embedding, 'vetor lido do cache');
         return new EmbeddingResult(
-          cached,
+          cached.embedding,
           this.PRIMARY_PROVIDER,
           this.PRIMARY_MODEL,
           this.VECTOR_DIM,
+          cached.source,
         );
       } catch (err) {
         this.logger.warn(
@@ -375,6 +381,7 @@ export class EmbeddingService implements OnModuleDestroy {
         this.PRIMARY_PROVIDER,
         this.PRIMARY_MODEL,
         this.VECTOR_DIM,
+        'miss',
       );
 
       await this.writeCache(normalized, embResult);
@@ -449,7 +456,7 @@ export class EmbeddingService implements OnModuleDestroy {
 
     const normalized = texts.map((t) => this.normalizeText(t));
     const results: (number[] | null)[] = await Promise.all(
-      normalized.map((n) => this.readCache(n)),
+      normalized.map(async (n) => (await this.readCache(n))?.embedding ?? null),
     );
 
     const uncachedIndices = results
