@@ -11,23 +11,23 @@ lido por Antigravity, Cursor, Claude Code e afins.
 
 ## 0. COMECE AQUI — onde o trabalho parou
 
-Última sessão: **2026-11-18** (fechamento da Etapa 9: busca sem acento e correção de tsquery na busca avançada).
+Última sessão: **2026-12-02 22:26 BRT = 2026-12-03 01:26 UTC** (Etapa 10: limpeza pós-Etapa 9; índice FTS antigo apagado, `VACUUM (ANALYZE)` na `BibleVerse`, ingestão diária sem agendamento).
 
 - **Backend:** 648 testes passando (65 specs Jest), lint 0, typecheck 0, static-checks 0.
 - **Frontend:** 73 testes passando (10 specs Vitest), lint 0 erros, typecheck 0 (`tsc --noEmit`).
 - **Produção frontend:** `https://frontend-v2-lake.vercel.app` (Vercel conectada ao Git: push na `main` publica).
 - **Backend Render:** `https://theosphere.onrender.com`, deploy automático pela `main` **funcionando**. ⚠️ O backend NÃO tem `setGlobalPrefix`: cada controller declara `api/v1/...` (só o health também). Sonde sempre com `/api/v1/<rota>` e um método que a rota aceita — sondar `GET` numa rota `POST` dá 404 e já gerou um falso diagnóstico de "Render parado".
-- **Banco Supabase:** 1.535 MB, plano Pro. **Gravável desde 2026-11-06** (`default_transaction_read_only=off`). As 24 migrações estão aplicadas (`prisma migrate status`: up to date). Smoke de produção `node backend/scripts/smoke-teste-producao.mjs`: 8/8 etapas ok (cadastro, login, anotação grava/lê, billing/usage, feedback, leitura bíblica).
+- **Banco Supabase:** 1.500 MB (1.573.031.059 bytes, medido em 2026-12-03 01:27 UTC, depois da Etapa 10), plano Pro. **Gravável desde 2026-11-06** (`default_transaction_read_only=off`). As 24 migrações até a Etapa 9 estão aplicadas; a 25ª (`20261202230000_drop_bible_verse_text_fts_idx`) não faz nada em produção, porque o índice já foi apagado, e é aplicada pelo `migrate deploy` no próximo deploy. Smoke de produção `node backend/scripts/smoke-teste-producao.mjs`: 8/8 etapas ok (cadastro, login, anotação grava/lê, billing/usage, feedback, leitura bíblica).
 - **Busca Textual sem Acento (FTS Normalizado) & Busca Avançada (Etapa 9):**
   - Função `public.theo_unaccent(text)` (IMMUTABLE PARALLEL SAFE STRICT) em ASCII puro.
-  - Índice GIN `BibleVerse_text_fts_norm_idx` (18 MB, válido) em produção. O índice legado `BibleVerse_text_fts_idx` (37 MB) permanece ativo até 24/11/2026 por segurança operacional.
+  - Índice GIN `BibleVerse_text_fts_norm_idx` (19 MB, válido) em produção. O índice legado `BibleVerse_text_fts_idx` (37 MB, último uso em 2026-11-18 01:31 UTC) foi apagado com `DROP INDEX CONCURRENTLY` na Etapa 10 (2026-12-02 22:26 BRT), por `backend/scripts/limpeza-pos-etapa-9.ts` (antes: banco 1.538 MB; `EXPLAIN` de `graca e paz` na NVA de 111 ms para 14 ms, ainda pelo índice novo).
   - Destaque sem acento no leitor (`VerseRow.tsx` / `theo-unaccent.ts`).
   - `toTsQuery` em `query-parser.ts` trata termos multi-palavra (como os gerados por normalização de maqaf `־` ou pontuação) via proximidade `(w1 <-> w2 <-> ... <-> wN)`, aplicando `:*` apenas à última palavra em prefixos.
   - `searchAdvanced` passa `tsQ` diretamente para `to_tsquery('simple', ${tsQ})`, sem re-normalização redundante de operadores no SQL.
 - **IA em produção restabelecida (2026-11-07):** chave nova do Gemini no Render; `/health/ai` = `ok`, chat com `degraded: false` (conferido de forma independente). No Render, `GEMINI_MODEL=gemini-3.5-flash` sobrepõe o padrão do código (`gemini-3.8-flash`), que estourava o timeout de 30 s. Ao mudar o padrão no código, lembre que a variável do Render prevalece. `AI_CREDITS_FREE_MONTHLY=100` ativo (smoke: `limite: 100`). `LIBRARY_VECTOR_SOURCE=resource_chunk` ativo no Render para busca na biblioteca via índice compacto (`ResourceChunk_embedding_bq_hnsw_idx`, 17 MB).
-- **Acervo e Índice de Recursos:** 88 obras distintas no `Resource` (89 entradas de catálogo), 45.092 chunks em `ResourceChunk` com embeddings `gemini:gemini-embedding-001:768` e índice compacto HNSW bit(768) de 17 MB; 140.286 referências em `ResourceReference` (31.912 `heading` + 108.374 `inline`); `UserEmbedding` higienizado e compacto (**40 linhas**, 20 `note` e 20 `highlight`, **296 kB**, medidas nesta sessão; cada smoke de produção cria usuário e anotação e não apaga; 0 `book_chunk`); índice compacto `BibleVerse_embedding_bq_hnsw_idx` com **65 MB**; soma total dos índices vetoriais no banco: **83,69 MB** (87.752.704 bytes; teto do Plano Nano < 150 MB atendido com ampla folga); catálogo canônico de 108 obras (`backend/src/bible/classic-catalog.ts`, sincronizado com `node scripts/sync-catalog.mjs`). Backup dos book_chunk preservado em `~/.theosphere_backups/user_embedding_book_chunks_20261111.jsonl.gz`.
+- **Acervo e Índice de Recursos:** 88 obras distintas no `Resource` (89 entradas de catálogo), 45.092 chunks em `ResourceChunk` com embeddings `gemini:gemini-embedding-001:768` e índice compacto HNSW bit(768) de 17 MB; 140.286 referências em `ResourceReference` (31.912 `heading` + 108.374 `inline`); `UserEmbedding` higienizado e compacto (**40 linhas**, 20 `note` e 20 `highlight`, **296 kB**, medidas nesta sessão; cada smoke de produção cria usuário e anotação e não apaga; 0 `book_chunk`); índice compacto `BibleVerse_embedding_bq_hnsw_idx` com **68 MB** (71.180.288 bytes); soma total dos índices vetoriais no banco: **85 MB** (89.522.176 bytes, medida em 2026-12-03; teto do Plano Nano < 150 MB atendido com ampla folga); catálogo canônico de 108 obras (`backend/src/bible/classic-catalog.ts`, sincronizado com `node scripts/sync-catalog.mjs`). Backup dos book_chunk preservado em `~/.theosphere_backups/user_embedding_book_chunks_20261111.jsonl.gz`.
 - **Busca Vetorial Binária em Duas Fases (`VECTOR_INDEX_MODE=binary`, padrão):** Recuperação candidata de $P = 200$ versículos via índice binário compacto (`bit(768)` com Hamming `<~>`), com `ef_search = 200` e `iterative_scan = 'relaxed_order'`, reordenados no banco com o vetor completo `<=>` (LIMIT 20). Recall empírico medido na Etapa 7.4 contra o ground-truth exato de ponto flutuante: BLIVRE 97,3% (Recall@10) / 95,7% (Recall@20), KJV 94,0% (Recall@10) / 90,0% (Recall@20).
-- **Plano Nano — Ingestão Diária KJV via GitHub Actions (2026-11-16):** Workflow `ingestao-diaria-embeddings.yml` configurado com cron `17 5 * * *` UTC (02:17 BRT), que dispara com cerca de 7 h de atraso na fila compartilhada. A rodada agendada `43877141434` (13:34 UTC) rodou após a rodada manual e não foi cancelada, totalizando 4.000 versículos gravados hoje. KJV atualmente com **26.605 versículos com vetor e 4.507 pendentes** (eram 6.507 pendentes no momento da medição da Etapa 7.4). Linhas mortas na `BibleVerse`: `n_dead_tup = 14.830`.
+- **Ingestão de embeddings concluída (Etapa 10, 2026-12-02 BRT):** a KJV está com **31.112 / 31.112** versículos com vetor, e as 7 traduções de busca estão completas. O workflow `ingestao-diaria-embeddings.yml` perdeu o `schedule` e roda só por `workflow_dispatch`, quando entrar tradução nova. Ele também foi desativado no GitHub (`gh workflow disable`); para rodar à mão, primeiro `gh workflow enable ingestao-diaria-embeddings.yml`. `VACUUM (ANALYZE)` manual em 2026-12-03 01:26 UTC (45,9 s): `n_dead_tup` caiu de 19.312 para **0**, com 186.476 linhas vivas.
 - **Workflow de Anulação de Vetores Anômalos:** `anular-vetores-anomalos.yml` configurado exclusivamente para disparo manual (`workflow_dispatch`), com `dry_run: true` ativo por padrão. Medição da Etapa 7.4 em 132.960 versículos: **0 anomalias** (< 0,20 ou > 0,85) em todas as traduções com vetor (`BLIVRE`, `WEB`, `LXX`, `WLC`, `KJV`).
 
 > **Histórico de entregas anteriores (itens 1 a 47):** Foi migrado integralmente para [CHANGELOG.md](CHANGELOG.md).
@@ -86,7 +86,7 @@ lido por Antigravity, Cursor, Claude Code e afins.
 
 - **D1:** Revogar o token do Railway exposto em `scripts/check-production-health.ts` no painel do Railway.
 - **D2:** Escolher e contratar gateway de pagamento (Mercado Pago, Asaas, Stripe) e configurar credenciais no dashboard do Render.
-- **D3 (SUPERADA / DESCARTADA):** Decisão sobre compressão de disco via `halfvec(768)` no Supabase. Superada pelo índice binário quantizado bit(768) de 65 MB (`BibleVerse_embedding_bq_hnsw_idx`), que estabilizou o banco em 1.516 MB e o consumo de memória sem alteração de schema. O script SQL correspondente foi preservado e renomeado para `docs/architecture/sql/halfvec_compression.DESCARTADO-substituido-por-binary-quantize.sql`.
+- **D3 (SUPERADA / DESCARTADA):** Decisão sobre compressão de disco via `halfvec(768)` no Supabase. Superada pelo índice binário quantizado bit(768) de 65 MB na época (`BibleVerse_embedding_bq_hnsw_idx`; 68 MB em 2026-12-03), que estabilizou o banco em 1.516 MB na época (1.500 MB depois da Etapa 10) e o consumo de memória sem alteração de schema. O script SQL correspondente foi preservado e renomeado para `docs/architecture/sql/halfvec_compression.DESCARTADO-substituido-por-binary-quantize.sql`.
 - **D4:** Licenciamento comercial de traduções modernas brasileiras de púlpito (ARA/ARC/NAA — SBB; NVI — Biblica).
 - **D5:** Orçamento mensal de infraestrutura (Render pago, Redis dedicado, CDN de assets).
 - **D6:** Definição do público prioritário (pastoral/homilético vs seminarista/acadêmico) para ordenação de entregas da Fase 2.
@@ -233,19 +233,19 @@ existir: sem ela, o próximo agente rediagnostica tudo do zero.
 
 **Medição direta no banco PostgreSQL:**
 
-| tradução | com embedding | total  | faltam | status                                                                                                           |
-| -------- | ------------- | ------ | ------ | ---------------------------------------------------------------------------------------------------------------- |
-| BLIVRE   | 31.102        | 31.102 | 0      | Completo                                                                                                         |
-| NVA      | 31.094        | 31.094 | 0      | Completo                                                                                                         |
-| KJV      | 26.605        | 31.112 | 4.507  | Em andamento (ingestão diária; 4.000 versículos gravados hoje após rodada agendada 43877141434; 4.507 pendentes) |
-| WEB      | 31.098        | 31.098 | 0      | Completo                                                                                                         |
-| LXX      | 22.942        | 22.942 | 0      | Completo (Brenton LXX)                                                                                           |
-| WLC      | 23.213        | 23.213 | 0      | Completo                                                                                                         |
-| TR       | 7.957         | 7.957  | 0      | Completo                                                                                                         |
-| SBLGNT   | 0             | 7.958  | 7.958  | Sem embedding (não entra na busca textual/semântica; reservada à morfologia e árvore sintática)                  |
+| tradução | com embedding | total  | faltam | status                                                                                          |
+| -------- | ------------- | ------ | ------ | ----------------------------------------------------------------------------------------------- |
+| BLIVRE   | 31.102        | 31.102 | 0      | Completo                                                                                        |
+| NVA      | 31.094        | 31.094 | 0      | Completo                                                                                        |
+| KJV      | 31.112        | 31.112 | 0      | Completo (ingestão diária concluída; medido em 2026-12-02)                                      |
+| WEB      | 31.098        | 31.098 | 0      | Completo                                                                                        |
+| LXX      | 22.942        | 22.942 | 0      | Completo (Brenton LXX)                                                                          |
+| WLC      | 23.213        | 23.213 | 0      | Completo                                                                                        |
+| TR       | 7.957         | 7.957  | 0      | Completo                                                                                        |
+| SBLGNT   | 0             | 7.958  | 7.958  | Sem embedding (não entra na busca textual/semântica; reservada à morfologia e árvore sintática) |
 
-Total de versículos no banco: **186.476 versículos** (KJV, WEB e WLC refletem a inserção de capítulos que estavam faltando: Jó 19–42 e Joel 4, inseridos por `scripts/completar-capitulos-faltantes.ts`). A KJV possui pendências cobertas pela ingestão diária via GitHub Actions (com 14.830 linhas mortas na tabela `BibleVerse`).
-O índice vetorial da Bíblia opera em formato binário quantizado de 65 MB (`BibleVerse_embedding_bq_hnsw_idx`, bit(768)), com soma total de índices vetoriais HNSW em 83,69 MB no banco total de 1.516 MB.
+Total de versículos no banco: **186.476 versículos** (KJV, WEB e WLC refletem a inserção de capítulos que estavam faltando: Jó 19–42 e Joel 4, inseridos por `scripts/completar-capitulos-faltantes.ts`). Todas as traduções de busca estão completas. Depois do `VACUUM (ANALYZE)` de 2026-12-03, a `BibleVerse` tem 0 linhas mortas.
+O índice vetorial da Bíblia opera em formato binário quantizado de 68 MB (`BibleVerse_embedding_bq_hnsw_idx`, bit(768)), com soma total de índices vetoriais HNSW em 85 MB no banco total de 1.500 MB (medido em 2026-12-03).
 A busca híbrida em `/api/v1/search/verses` opera em duas fases com os dois braços (Full-Text + Vetorial Binário P=200) respondendo `meta.vectorArm: "ok"`.
 
 Rode `node backend/scratch/diagnostico-embeddings.js` para reconferir a qualquer momento: é somente leitura e não gasta cota.
@@ -289,10 +289,6 @@ A tabela `BibleVerse` contém 8 edições canônicas de domínio público/licen�
 - A interface (`BibleReader.tsx` e `TranslationPicker.tsx`) mapeia as edições integrais com identificação de idioma (PT, EN, GR, HE, LA) e sinaliza explicitamente qualquer amostra com a tag `Amostra` (`isPartial: true`).
 - **Limitação conhecida (Hebraico):** prefixos (ה, ל, ו, ב, מ, כ, ש) contam como palavra distinta; אלהים sozinho = 623 versículos, com qualquer prefixo = 1.071. Depende de morfologia (Fase 2).
 
-### 📅 Pendência com data
-
-- **24/11/2026:** DROP INDEX CONCURRENTLY "BibleVerse_text_fts_idx" (37 MB), à noite, depois de confirmar que pg_stat_user_indexes.last_idx_scan do BibleVerse_text_fts_idx é anterior ao deploy do 5c5bac5 (18/11) ou nulo.
-
 ### 🟢 Acervo Clássico, Biblioteca Teológica e Índice de Referências (`Resource`)
 
 - **Léxico e Morfologia:** integrado com concordância Strong, léxico TAGNT grego/hebraico, **137.741 palavras** em `InterlinearWord` (`SBLGNT` via MACULA Greek) e **7.943 árvores sintáticas anotadas** (`macula-lowfat`).
@@ -308,7 +304,7 @@ A tabela `BibleVerse` contém 8 edições canônicas de domínio público/licen�
 
 ### ⚠️ Hardcoded userId em drive-rag.service.ts (handleDailySync)
 
-- **Arquivo:** `backend/src/rag/drive-rag.service.ts:63`
+- **Arquivo:** `backend/src/rag/drive-rag.service.ts`, método `handleDailySync`
 - **Problema:** O cron de sincronização diária (`handleDailySync`) possui um UUID fixo de usuário (`userId = 'e850cb80-d129-4810-957b-bc94d1fe2aee' // Usuário principal/admin`).
 - **Estado:** O cron agora está protegido e inoperante por padrão pela trava de ingestão legada (`ALLOW_LEGACY_LIBRARY_INGEST !== 'true'`), mas o `userId` hardcoded precisa ser parametrizado via variável de ambiente (`SYSTEM_ADMIN_USER_ID`) ou associado a um usuário de sistema quando a migração para `Resource` for concluída.
 
