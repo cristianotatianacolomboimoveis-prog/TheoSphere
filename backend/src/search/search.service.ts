@@ -1,7 +1,10 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma.service';
-import { EmbeddingService } from '../rag/embedding.service';
+import {
+  EmbeddingService,
+  type EmbedCacheSource,
+} from '../rag/embedding.service';
 import {
   parseAdvancedQuery,
   toTsQuery,
@@ -9,6 +12,10 @@ import {
 } from './query-parser';
 import { resolveBookId } from '../common/book-map';
 import { LruCache } from '../common/lru-cache';
+import {
+  BinaryVectorPathExecutor,
+  type VectorQueryPath,
+} from '../common/binary-vector-search';
 
 export interface HybridSearchOptions {
   /** Limit returned results. Default 20, capped at 100. */
@@ -88,6 +95,7 @@ interface KeywordRow {
 @Injectable()
 export class SearchService {
   private readonly logger = new Logger(SearchService.name);
+  private readonly binaryExecutor = new BinaryVectorPathExecutor(this.logger);
 
   // ── L1 In-Memory Caches (latência < 2ms para referências e buscas frequentes) ──
   private readonly referenceCache = new LruCache<string, HybridHit[]>({
@@ -199,12 +207,28 @@ export class SearchService {
     let vectorStatus: 'ok' | 'empty' | 'failed' = 'ok';
     let vectorMs = 0;
     let keywordMs = 0;
+    const vectorTiming: {
+      embedMs: number | null;
+      dbMs: number | null;
+      embedCache: EmbedCacheSource | null;
+      vectorPath: VectorQueryPath | null;
+    } = {
+      embedMs: null,
+      dbMs: null,
+      embedCache: null,
+      vectorPath: null,
+    };
     const tRetrievers = Date.now();
     const [vectorHits, keywordHits] = await Promise.all([
       (async () => {
         const t0 = Date.now();
         try {
-          const res = await this.vectorSearch(trimmed, poolSize, translation);
+          const res = await this.vectorSearch(
+            trimmed,
+            poolSize,
+            translation,
+            vectorTiming,
+          );
           vectorMs = Date.now() - t0;
           if (!res || res.length === 0) vectorStatus = 'empty';
           return res;
@@ -240,6 +264,10 @@ export class SearchService {
     for (const [key, value] of [
       ['vectorStatus', vectorStatus],
       ['vectorMs', vectorMs],
+      ['embedMs', vectorTiming.embedMs],
+      ['dbMs', vectorTiming.dbMs],
+      ['embedCache', vectorTiming.embedCache],
+      ['vectorPath', vectorTiming.vectorPath],
       ['keywordMs', keywordMs],
       ['fusionMs', fusionMs],
       ['retrieversMs', retrieversMs],
@@ -257,6 +285,10 @@ export class SearchService {
       meta: {
         vectorStatus,
         vectorMs,
+        embedMs: vectorTiming.embedMs,
+        dbMs: vectorTiming.dbMs,
+        embedCache: vectorTiming.embedCache,
+        vectorPath: vectorTiming.vectorPath,
         keywordMs,
         fusionMs,
         retrieversMs,
@@ -401,42 +433,70 @@ export class SearchService {
     query: string,
     poolSize: number,
     translation?: string,
+    timing?: {
+      embedMs: number | null;
+      dbMs: number | null;
+      embedCache: EmbedCacheSource | null;
+      vectorPath: VectorQueryPath | null;
+    },
   ): Promise<VectorRow[]> {
     // Falha do provedor de embedding é FALHA do braço vetorial, não vazio.
     // Deixar propagar para o outer .catch em hybridSearchVerses, que marca
     // `vectorStatus='failed'` (visível ao cliente como `meta.vectorArm`).
     // Engolir o erro aqui e devolver [] tornava um teto de gastos no Gemini
     // indistinguível de "não há embeddings povoados" (regressão 2026-07).
+    const tEmbed = Date.now();
     const embResult = await this.embeddings.createEmbedding(query);
+    if (timing) {
+      timing.embedMs = Date.now() - tEmbed;
+      timing.embedCache = (embResult as any).cacheSource ?? 'miss';
+    }
     const vector = (embResult as any).vector || embResult;
     const literal = `[${vector
       .map((n: number) => (Number.isFinite(n) ? n : 0))
       .join(',')}]`;
 
     const mode = process.env.VECTOR_INDEX_MODE || 'binary';
+    const tDb = Date.now();
     if (mode === 'full') {
-      return this.fullVectorSearch(literal, poolSize, translation);
+      const rows = await this.fullVectorSearch(literal, poolSize, translation);
+      if (timing) {
+        timing.dbMs = Date.now() - tDb;
+        timing.vectorPath = 'single';
+      }
+      return rows;
     }
 
-    return this.binaryVectorSearch(literal, poolSize, translation);
+    const { rows, path } = await this.binaryVectorSearch(
+      literal,
+      poolSize,
+      translation,
+    );
+    if (timing) {
+      timing.dbMs = Date.now() - tDb;
+      timing.vectorPath = path;
+    }
+    return rows;
   }
 
   private async binaryVectorSearch(
     literal: string,
     poolSize: number,
     translation?: string,
-  ): Promise<VectorRow[]> {
+  ): Promise<{ rows: VectorRow[]; path: VectorQueryPath }> {
     const pEnv = parseInt(process.env.VECTOR_RERANK_CANDIDATES || '200', 10);
     const baseP = Number.isFinite(pEnv) && pEnv > 0 ? pEnv : 200;
     // Se P for menor que o poolSize pedido, usa o maior dos dois para evitar truncamento
     const P = Math.max(baseP, poolSize);
     const efSearch = computeEfSearch(P, process.env.HNSW_EF_SEARCH);
 
-    return this.prisma.$transaction(
-      async (tx) => {
-        await tx.$executeRawUnsafe(`SET LOCAL hnsw.ef_search = ${efSearch};`);
-
-        return tx.$queryRaw<VectorRow[]>`
+    return this.binaryExecutor.execute({
+      efSearch,
+      envEfSearch: process.env.HNSW_EF_SEARCH,
+      runSingle: () =>
+        this.prisma.$queryRaw<
+          Array<VectorRow & { ef_search_effective?: unknown }>
+        >`
         WITH candidatos AS (
           SELECT id, "bookId", chapter, verse, translation, text, embedding
           FROM "BibleVerse"
@@ -446,14 +506,38 @@ export class SearchService {
           LIMIT ${P}
         )
         SELECT id, "bookId", chapter, verse, translation, text,
-               (embedding <=> ${Prisma.raw(`'${literal}'::vector`)}) AS distance
+               (embedding <=> ${Prisma.raw(`'${literal}'::vector`)}) AS distance,
+               current_setting('hnsw.ef_search', true) AS ef_search_effective
         FROM candidatos
         ORDER BY distance
         LIMIT ${poolSize};
-      `;
-      },
-      { timeout: 15000, maxWait: 5000 },
-    );
+      `,
+      runFallback: () =>
+        this.prisma.$transaction(
+          async (tx) => {
+            await tx.$executeRawUnsafe(
+              `SET LOCAL hnsw.ef_search = ${efSearch};`,
+            );
+
+            return tx.$queryRaw<VectorRow[]>`
+            WITH candidatos AS (
+              SELECT id, "bookId", chapter, verse, translation, text, embedding
+              FROM "BibleVerse"
+              WHERE embedding IS NOT NULL
+                AND (${translation ?? null}::text IS NULL OR translation = ${translation ?? null})
+              ORDER BY binary_quantize(embedding)::bit(768) <~> binary_quantize(${Prisma.raw(`'${literal}'::vector`)})::bit(768)
+              LIMIT ${P}
+            )
+            SELECT id, "bookId", chapter, verse, translation, text,
+                   (embedding <=> ${Prisma.raw(`'${literal}'::vector`)}) AS distance
+            FROM candidatos
+            ORDER BY distance
+            LIMIT ${poolSize};
+          `;
+          },
+          { timeout: 15000, maxWait: 5000 },
+        ),
+    });
   }
 
   private async fullVectorSearch(

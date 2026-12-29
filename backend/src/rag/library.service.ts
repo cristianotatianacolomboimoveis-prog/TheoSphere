@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma.service';
 import { EmbeddingService } from './embedding.service';
 import { computeEfSearch } from '../search/search.service';
+import { BinaryVectorPathExecutor } from '../common/binary-vector-search';
 
 export interface LibraryExcerpt {
   /** Trecho de texto encontrado no livro do usuário */
@@ -59,6 +60,7 @@ export interface ResourceChunkHit {
 @Injectable()
 export class LibraryService {
   private readonly logger = new Logger(LibraryService.name);
+  private readonly binaryExecutor = new BinaryVectorPathExecutor(this.logger);
 
   constructor(
     private readonly prisma: PrismaService,
@@ -97,12 +99,13 @@ export class LibraryService {
       const efSearch = computeEfSearch(P, process.env.HNSW_EF_SEARCH);
 
       try {
-        const rows = await this.prisma.$transaction(
-          async (tx) => {
-            await tx.$executeRawUnsafe(
-              `SET LOCAL hnsw.ef_search = ${efSearch};`,
-            );
-            return tx.$queryRaw<Array<ResourceChunkHit>>`
+        const { rows } = await this.binaryExecutor.execute({
+          efSearch,
+          envEfSearch: process.env.HNSW_EF_SEARCH,
+          runSingle: () =>
+            this.prisma.$queryRaw<
+              Array<ResourceChunkHit & { ef_search_effective?: unknown }>
+            >`
             WITH candidatos AS (
               SELECT rc.id, rc.text, rc."chunkIndex", res.slug, res.title, res.author, rc.embedding
               FROM "ResourceChunk" rc
@@ -112,14 +115,37 @@ export class LibraryService {
               LIMIT ${P}
             )
             SELECT text, title, author, slug, "chunkIndex",
-                   (embedding <=> ${Prisma.raw(`'${literal}'::vector`)}) AS distance
+                   (embedding <=> ${Prisma.raw(`'${literal}'::vector`)}) AS distance,
+                   current_setting('hnsw.ef_search', true) AS ef_search_effective
             FROM candidatos
             ORDER BY distance
             LIMIT ${limit};
-          `;
-          },
-          { timeout: 15000, maxWait: 5000 },
-        );
+          `,
+          runFallback: () =>
+            this.prisma.$transaction(
+              async (tx) => {
+                await tx.$executeRawUnsafe(
+                  `SET LOCAL hnsw.ef_search = ${efSearch};`,
+                );
+                return tx.$queryRaw<Array<ResourceChunkHit>>`
+                WITH candidatos AS (
+                  SELECT rc.id, rc.text, rc."chunkIndex", res.slug, res.title, res.author, rc.embedding
+                  FROM "ResourceChunk" rc
+                  JOIN "Resource" res ON res.id = rc."resourceId"
+                  WHERE rc.embedding IS NOT NULL
+                  ORDER BY binary_quantize(rc.embedding)::bit(768) <~> binary_quantize(${Prisma.raw(`'${literal}'::vector`)})::bit(768)
+                  LIMIT ${P}
+                )
+                SELECT text, title, author, slug, "chunkIndex",
+                       (embedding <=> ${Prisma.raw(`'${literal}'::vector`)}) AS distance
+                FROM candidatos
+                ORDER BY distance
+                LIMIT ${limit};
+              `;
+              },
+              { timeout: 15000, maxWait: 5000 },
+            ),
+        });
 
         return rows;
       } catch (err) {
