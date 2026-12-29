@@ -17,6 +17,24 @@ export interface BinaryVectorExecutionResult<T> {
 const WARN_INTERVAL_MS = 60_000;
 
 /**
+ * Serializa um vetor numérico para o literal PostgreSQL `'[...]'` preservando
+ * a precisão completa de float4 (32 bits do pgvector) com 9 dígitos significativos.
+ * Valores não-finitos (NaN, Infinity, -Infinity) e -0 são normalizados para '0'.
+ */
+export function formatVectorLiteral(vector: readonly number[]): string {
+  const parts = new Array<string>(vector.length);
+  for (let i = 0; i < vector.length; i++) {
+    const n = vector[i];
+    if (!Number.isFinite(n) || n === 0) {
+      parts[i] = '0';
+    } else {
+      parts[i] = Number(Math.fround(n).toPrecision(9)).toString();
+    }
+  }
+  return `[${parts.join(',')}]`;
+}
+
+/**
  * Executa a busca binária em duas fases tentando primeiro o caminho de 1 ida
  * ao banco (sem $transaction nem SET LOCAL), validando `ef_search_effective`
  * retornado pela própria consulta. Se o backend do pooler ainda estiver com
