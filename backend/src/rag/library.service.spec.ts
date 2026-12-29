@@ -7,6 +7,7 @@ describe('LibraryService (Etapa 3 - LIBRARY_VECTOR_SOURCE)', () => {
   let service: LibraryService;
   let prisma: {
     $queryRaw: jest.Mock;
+    $queryRawUnsafe: jest.Mock;
     $transaction: jest.Mock;
     $executeRawUnsafe: jest.Mock;
   };
@@ -18,6 +19,7 @@ describe('LibraryService (Etapa 3 - LIBRARY_VECTOR_SOURCE)', () => {
 
     prisma = {
       $queryRaw: jest.fn().mockResolvedValue([]),
+      $queryRawUnsafe: jest.fn().mockResolvedValue([]),
       $transaction: jest.fn().mockImplementation(async (fn: any) => fn(prisma)),
       $executeRawUnsafe: jest.fn().mockResolvedValue(1),
     };
@@ -84,18 +86,17 @@ describe('LibraryService (Etapa 3 - LIBRARY_VECTOR_SOURCE)', () => {
       process.env.LIBRARY_VECTOR_SOURCE = 'resource_chunk';
       delete process.env.VECTOR_INDEX_MODE;
 
-      prisma.$queryRaw
-        .mockResolvedValueOnce([
-          {
-            text: 'Texto de teologia clássica...',
-            title: 'Institutas da Religião Cristã',
-            author: 'João Calvino',
-            slug: 'institutas-calvino',
-            chunkIndex: 10,
-            distance: 0.12,
-          },
-        ])
-        .mockResolvedValueOnce([]); // fulltext
+      prisma.$queryRawUnsafe.mockResolvedValueOnce([
+        {
+          text: 'Texto de teologia clássica...',
+          title: 'Institutas da Religião Cristã',
+          author: 'João Calvino',
+          slug: 'institutas-calvino',
+          chunkIndex: 10,
+          distance: 0.12,
+        },
+      ]);
+      prisma.$queryRaw.mockResolvedValueOnce([]); // fulltext
 
       const hits = await service.lookup('user-123', 'justificação pela fé', {
         limit: 10,
@@ -105,10 +106,7 @@ describe('LibraryService (Etapa 3 - LIBRARY_VECTOR_SOURCE)', () => {
       expect(hits[0].fileName).toBe('Institutas da Religião Cristã');
       expect(hits[0].fileId).toBe('institutas-calvino');
 
-      const vectorSql = (
-        prisma.$queryRaw.mock.calls[0][0].strings ||
-        prisma.$queryRaw.mock.calls[0][0]
-      ).join(' ');
+      const vectorSql = String(prisma.$queryRawUnsafe.mock.calls[0][0]);
       expect(vectorSql).toContain('"ResourceChunk"');
       expect(vectorSql).toContain('"Resource"');
       expect(vectorSql).not.toContain('binary_quantize');
@@ -120,9 +118,11 @@ describe('LibraryService (Etapa 3 - LIBRARY_VECTOR_SOURCE)', () => {
       process.env.VECTOR_INDEX_MODE = 'binary';
       process.env.VECTOR_RERANK_CANDIDATES = '150';
 
-      prisma.$queryRaw.mockImplementation(async (queryParam: any) => {
-        const sql = (queryParam.strings || queryParam).join(' ');
-        if (sql.includes('binary_quantize')) {
+      prisma.$queryRawUnsafe.mockImplementation(async (sql: string) => {
+        if (
+          sql.includes('binary_quantize') &&
+          !sql.includes('ef_search_effective')
+        ) {
           return [
             {
               text: 'Texto binarizado...',
@@ -146,17 +146,15 @@ describe('LibraryService (Etapa 3 - LIBRARY_VECTOR_SOURCE)', () => {
         expect.stringContaining('SET LOCAL hnsw.ef_search = 150'),
       );
 
-      const vectorCall = prisma.$queryRaw.mock.calls.find((call: any) => {
-        const sql = (call[0].strings || call[0]).join(' ');
-        return sql.includes('binary_quantize');
-      });
+      const vectorCall = prisma.$queryRawUnsafe.mock.calls.find((call: any) =>
+        String(call[0]).includes('binary_quantize'),
+      );
       expect(vectorCall).toBeDefined();
-      const vectorSql = (vectorCall[0].strings || vectorCall[0]).join(' ');
+      const vectorSql = String(vectorCall[0]);
       expect(vectorSql).toContain('"ResourceChunk"');
       expect(vectorSql).toContain(
-        'binary_quantize(rc.embedding)::bit(768) <~> binary_quantize(',
+        'binary_quantize(rc.embedding)::bit(768) <~> binary_quantize($1::vector)::bit(768)',
       );
-      expect(vectorSql).toContain('<~>');
       expect(hits).toHaveLength(1);
     });
 
@@ -165,7 +163,7 @@ describe('LibraryService (Etapa 3 - LIBRARY_VECTOR_SOURCE)', () => {
       process.env.VECTOR_INDEX_MODE = 'binary';
       process.env.VECTOR_RERANK_CANDIDATES = '200';
 
-      prisma.$queryRaw.mockResolvedValue([
+      prisma.$queryRawUnsafe.mockResolvedValue([
         {
           text: 'Comentário clássico sobre justificação',
           title: 'Institutas',
@@ -180,13 +178,11 @@ describe('LibraryService (Etapa 3 - LIBRARY_VECTOR_SOURCE)', () => {
         limit: 10,
       });
 
-      const vectorCall = prisma.$queryRaw.mock.calls.find((call: any[]) => {
-        const sql = (call[0]?.strings || call[0] || []).join(' ');
-        return sql.includes('binary_quantize');
-      });
+      const vectorCall = prisma.$queryRawUnsafe.mock.calls.find((call: any[]) =>
+        String(call[0]).includes('binary_quantize'),
+      );
       expect(vectorCall).toBeDefined();
-      const vectorSql = (vectorCall[0].strings || vectorCall[0]).join(' ');
-      expect(vectorSql).toContain('rc.embedding IS NOT NULL');
+      expect(String(vectorCall[0])).toContain('rc.embedding IS NOT NULL');
     });
 
     it('no modo binary, passa { timeout: 15000, maxWait: 5000 } ao $transaction (padrão do Prisma é 5 s)', async () => {
@@ -194,7 +190,7 @@ describe('LibraryService (Etapa 3 - LIBRARY_VECTOR_SOURCE)', () => {
       process.env.VECTOR_INDEX_MODE = 'binary';
       process.env.VECTOR_RERANK_CANDIDATES = '200';
 
-      prisma.$queryRaw.mockResolvedValue([]);
+      prisma.$queryRawUnsafe.mockResolvedValue([]);
 
       await service.lookup('user-123', 'timeout da transação binária', {
         limit: 10,
@@ -212,7 +208,7 @@ describe('LibraryService (Etapa 3 - LIBRARY_VECTOR_SOURCE)', () => {
       process.env.VECTOR_INDEX_MODE = 'binary';
       process.env.VECTOR_RERANK_CANDIDATES = '10';
 
-      prisma.$queryRaw.mockResolvedValue([]);
+      prisma.$queryRawUnsafe.mockResolvedValue([]);
 
       // limit 25 é maior que baseP 10
       await service.lookup('user-123', 'termo qualquer', { limit: 25 });
@@ -221,14 +217,12 @@ describe('LibraryService (Etapa 3 - LIBRARY_VECTOR_SOURCE)', () => {
       expect(prisma.$executeRawUnsafe).toHaveBeenCalledWith(
         expect.stringContaining('SET LOCAL hnsw.ef_search = 25'),
       );
-      const vectorCall = prisma.$queryRaw.mock.calls.find((call: any) => {
-        const sql = (call[0].strings || call[0]).join(' ');
-        return sql.includes('binary_quantize');
-      });
+      const vectorCall = prisma.$queryRawUnsafe.mock.calls.find((call: any) =>
+        String(call[0]).includes('binary_quantize'),
+      );
       expect(vectorCall).toBeDefined();
-      const sql = (vectorCall[0].strings || vectorCall[0]).join(' ');
-      expect(sql).toContain(
-        'binary_quantize(rc.embedding)::bit(768) <~> binary_quantize(',
+      expect(String(vectorCall[0])).toContain(
+        'binary_quantize(rc.embedding)::bit(768) <~> binary_quantize($1::vector)::bit(768)',
       );
       expect(vectorCall.slice(1)).toContain(25);
     });
@@ -258,9 +252,11 @@ describe('LibraryService (Etapa 3 - LIBRARY_VECTOR_SOURCE)', () => {
       prisma.$transaction.mockRejectedValueOnce(
         new Error('binary operator missing'),
       );
-      prisma.$queryRaw.mockImplementation(async (queryParam: any) => {
-        const sql = (queryParam.strings || queryParam).join(' ');
-        if (sql.includes('"ResourceChunk"') && !sql.includes('ILIKE')) {
+      prisma.$queryRawUnsafe.mockImplementation(async (sql: string) => {
+        if (
+          sql.includes('"ResourceChunk"') &&
+          !sql.includes('binary_quantize')
+        ) {
           return [
             {
               text: 'Fallback do ResourceChunk...',
@@ -280,18 +276,17 @@ describe('LibraryService (Etapa 3 - LIBRARY_VECTOR_SOURCE)', () => {
       });
 
       expect(prisma.$transaction).toHaveBeenCalled();
-      expect(prisma.$queryRaw).toHaveBeenCalled();
+      expect(prisma.$queryRawUnsafe).toHaveBeenCalled();
       expect(hits).toHaveLength(1);
       expect(hits[0].content).toBe('Fallback do ResourceChunk...');
     });
 
-    it('no modo binary com ef_search_effective="200", executa em 1 ida sem $transaction e remove ef_search_effective', async () => {
+    it('no modo binary com ef_search_effective="200", executa em 1 ida com parâmetro único ($1::vector) sem $transaction e remove ef_search_effective', async () => {
       process.env.LIBRARY_VECTOR_SOURCE = 'resource_chunk';
       process.env.VECTOR_INDEX_MODE = 'binary';
       process.env.VECTOR_RERANK_CANDIDATES = '200';
 
-      prisma.$queryRaw.mockImplementation(async (queryParam: any) => {
-        const sql = (queryParam.strings || queryParam).join(' ');
+      prisma.$queryRawUnsafe.mockImplementation(async (sql: string) => {
         if (sql.includes('ef_search_effective')) {
           return [
             {
@@ -311,6 +306,14 @@ describe('LibraryService (Etapa 3 - LIBRARY_VECTOR_SOURCE)', () => {
       const hits = await service.searchResourceChunksVector('graça', 10);
 
       expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(prisma.$queryRawUnsafe).toHaveBeenCalledTimes(1);
+      const [sql, ...params] = prisma.$queryRawUnsafe.mock.calls[0];
+      expect(String(sql)).toContain('$1::vector');
+      expect(
+        params.filter(
+          (p: unknown) => typeof p === 'string' && p.startsWith('['),
+        ),
+      ).toHaveLength(1);
       expect(hits).toHaveLength(1);
       expect(hits[0].text).toBe('Trecho em 1 ida');
       expect(
@@ -324,7 +327,7 @@ describe('LibraryService (Etapa 3 - LIBRARY_VECTOR_SOURCE)', () => {
       process.env.VECTOR_RERANK_CANDIDATES = '200';
       process.env.HNSW_EF_SEARCH = '400';
 
-      prisma.$queryRaw.mockResolvedValue([
+      prisma.$queryRawUnsafe.mockResolvedValue([
         {
           text: 'Trecho 400',
           title: 'Confissões',

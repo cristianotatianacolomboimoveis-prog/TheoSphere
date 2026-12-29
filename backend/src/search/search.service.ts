@@ -14,6 +14,7 @@ import { resolveBookId } from '../common/book-map';
 import { LruCache } from '../common/lru-cache';
 import {
   BinaryVectorPathExecutor,
+  formatVectorLiteral,
   type VectorQueryPath,
 } from '../common/binary-vector-search';
 
@@ -452,9 +453,7 @@ export class SearchService {
       timing.embedCache = (embResult as any).cacheSource ?? 'miss';
     }
     const vector = (embResult as any).vector || embResult;
-    const literal = `[${vector
-      .map((n: number) => (Number.isFinite(n) ? n : 0))
-      .join(',')}]`;
+    const literal = formatVectorLiteral(vector);
 
     const mode = process.env.VECTOR_INDEX_MODE || 'binary';
     const tDb = Date.now();
@@ -489,29 +488,48 @@ export class SearchService {
     // Se P for menor que o poolSize pedido, usa o maior dos dois para evitar truncamento
     const P = Math.max(baseP, poolSize);
     const efSearch = computeEfSearch(P, process.env.HNSW_EF_SEARCH);
+    const transParam = translation ?? null;
+
+    const singleSql = `
+        WITH candidatos AS (
+          SELECT id, "bookId", chapter, verse, translation, text, embedding
+          FROM "BibleVerse"
+          WHERE embedding IS NOT NULL
+            AND ($1::text IS NULL OR translation = $1)
+          ORDER BY binary_quantize(embedding)::bit(768) <~> binary_quantize($2::vector)::bit(768)
+          LIMIT $3
+        )
+        SELECT id, "bookId", chapter, verse, translation, text,
+               (embedding <=> $2::vector) AS distance,
+               current_setting('hnsw.ef_search', true) AS ef_search_effective
+        FROM candidatos
+        ORDER BY distance
+        LIMIT $4;
+      `;
+
+    const fallbackSql = `
+            WITH candidatos AS (
+              SELECT id, "bookId", chapter, verse, translation, text, embedding
+              FROM "BibleVerse"
+              WHERE embedding IS NOT NULL
+                AND ($1::text IS NULL OR translation = $1)
+              ORDER BY binary_quantize(embedding)::bit(768) <~> binary_quantize($2::vector)::bit(768)
+              LIMIT $3
+            )
+            SELECT id, "bookId", chapter, verse, translation, text,
+                   (embedding <=> $2::vector) AS distance
+            FROM candidatos
+            ORDER BY distance
+            LIMIT $4;
+          `;
 
     return this.binaryExecutor.execute({
       efSearch,
       envEfSearch: process.env.HNSW_EF_SEARCH,
       runSingle: () =>
-        this.prisma.$queryRaw<
+        this.prisma.$queryRawUnsafe<
           Array<VectorRow & { ef_search_effective?: unknown }>
-        >`
-        WITH candidatos AS (
-          SELECT id, "bookId", chapter, verse, translation, text, embedding
-          FROM "BibleVerse"
-          WHERE embedding IS NOT NULL
-            AND (${translation ?? null}::text IS NULL OR translation = ${translation ?? null})
-          ORDER BY binary_quantize(embedding)::bit(768) <~> binary_quantize(${Prisma.raw(`'${literal}'::vector`)})::bit(768)
-          LIMIT ${P}
-        )
-        SELECT id, "bookId", chapter, verse, translation, text,
-               (embedding <=> ${Prisma.raw(`'${literal}'::vector`)}) AS distance,
-               current_setting('hnsw.ef_search', true) AS ef_search_effective
-        FROM candidatos
-        ORDER BY distance
-        LIMIT ${poolSize};
-      `,
+        >(singleSql, transParam, literal, P, poolSize),
       runFallback: () =>
         this.prisma.$transaction(
           async (tx) => {
@@ -519,21 +537,13 @@ export class SearchService {
               `SET LOCAL hnsw.ef_search = ${efSearch};`,
             );
 
-            return tx.$queryRaw<VectorRow[]>`
-            WITH candidatos AS (
-              SELECT id, "bookId", chapter, verse, translation, text, embedding
-              FROM "BibleVerse"
-              WHERE embedding IS NOT NULL
-                AND (${translation ?? null}::text IS NULL OR translation = ${translation ?? null})
-              ORDER BY binary_quantize(embedding)::bit(768) <~> binary_quantize(${Prisma.raw(`'${literal}'::vector`)})::bit(768)
-              LIMIT ${P}
-            )
-            SELECT id, "bookId", chapter, verse, translation, text,
-                   (embedding <=> ${Prisma.raw(`'${literal}'::vector`)}) AS distance
-            FROM candidatos
-            ORDER BY distance
-            LIMIT ${poolSize};
-          `;
+            return tx.$queryRawUnsafe<VectorRow[]>(
+              fallbackSql,
+              transParam,
+              literal,
+              P,
+              poolSize,
+            );
           },
           { timeout: 15000, maxWait: 5000 },
         ),
@@ -545,15 +555,21 @@ export class SearchService {
     poolSize: number,
     translation?: string,
   ): Promise<VectorRow[]> {
-    return this.prisma.$queryRaw<VectorRow[]>`
+    const fullSql = `
       SELECT id, "bookId", chapter, verse, translation, text,
-             (embedding <=> ${Prisma.raw(`'${literal}'::vector`)}) AS distance
+             (embedding <=> $2::vector) AS distance
       FROM "BibleVerse"
       WHERE embedding IS NOT NULL
-        AND (${translation ?? null}::text IS NULL OR translation = ${translation ?? null})
-      ORDER BY embedding <=> ${Prisma.raw(`'${literal}'::vector`)}
-      LIMIT ${poolSize};
+        AND ($1::text IS NULL OR translation = $1)
+      ORDER BY embedding <=> $2::vector
+      LIMIT $3;
     `;
+    return this.prisma.$queryRawUnsafe<VectorRow[]>(
+      fullSql,
+      translation ?? null,
+      literal,
+      poolSize,
+    );
   }
 
   private async keywordSearch(
