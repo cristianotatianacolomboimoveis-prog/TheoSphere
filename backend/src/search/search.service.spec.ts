@@ -360,8 +360,115 @@ describe('SearchService', () => {
       expect(typeof out.dbMs).toBe('number');
       expect(out.embedCache).toBe('l1');
       expect(out.vectorPath).toBe('single');
+      expect(out.rerankSource).toBe('full');
       expect(JSON.stringify(out)).not.toContain('embedCache');
       expect(JSON.stringify(out)).not.toContain('vectorPath');
+      expect(JSON.stringify(out)).not.toContain('rerankSource');
+    });
+
+    describe('RERANK_HALF (reordenação por halfvec)', () => {
+      const prevRerank = process.env.RERANK_HALF;
+      afterEach(() => {
+        if (prevRerank === undefined) {
+          delete process.env.RERANK_HALF;
+        } else {
+          process.env.RERANK_HALF = prevRerank;
+        }
+      });
+
+      it.each([
+        ['ausente', undefined],
+        ['off', 'off'],
+        ['valor inválido ("true")', 'true'],
+        ['valor inválido ("yes")', 'yes'],
+      ])(
+        'com RERANK_HALF %s, mantém SQL original sem LEFT JOIN/halfvec e expõe rerankSource="full"',
+        async (_label, envVal) => {
+          if (envVal === undefined) delete process.env.RERANK_HALF;
+          else process.env.RERANK_HALF = envVal;
+          process.env.VECTOR_INDEX_MODE = 'binary';
+          embeddings.createEmbedding.mockResolvedValue(
+            new Array(768).fill(0.1),
+          );
+          prisma.$queryRaw.mockResolvedValue([]);
+          prisma.$queryRawUnsafe.mockResolvedValue([vectorRow('V1', '200')]);
+
+          const out = (await service.hybridSearchVerses(
+            `rerank off ${_label}`,
+          )) as any;
+
+          const sql = String(prisma.$queryRawUnsafe.mock.calls[0][0]);
+          expect(sql).toContain('(embedding <=> $2::vector) AS distance');
+          expect(sql).not.toContain('BibleVerseHalfEmbedding');
+          expect(sql).not.toContain('COALESCE');
+          expect(out.rerankSource).toBe('full');
+        },
+      );
+
+      it('com RERANK_HALF="on" no caminho single, usa LEFT JOIN e COALESCE com halfvec e expõe rerankSource="half"', async () => {
+        process.env.RERANK_HALF = 'on';
+        process.env.VECTOR_INDEX_MODE = 'binary';
+        embeddings.createEmbedding.mockResolvedValue(new Array(768).fill(0.1));
+        prisma.$queryRaw.mockResolvedValue([]);
+        prisma.$queryRawUnsafe.mockResolvedValue([vectorRow('V1', '200')]);
+
+        const out = (await service.hybridSearchVerses(
+          'rerank on single',
+        )) as any;
+
+        const sql = String(prisma.$queryRawUnsafe.mock.calls[0][0]);
+        expect(sql).toContain(
+          'LEFT JOIN "BibleVerseHalfEmbedding" h ON h.id = candidatos.id',
+        );
+        expect(sql).toContain(
+          'COALESCE(h.embedding <=> $2::halfvec(768), candidatos.embedding <=> $2::vector) AS distance',
+        );
+        expect(sql).toContain(
+          "current_setting('hnsw.ef_search', true) AS ef_search_effective",
+        );
+        expect(out.vectorPath).toBe('single');
+        expect(out.rerankSource).toBe('half');
+        expect(JSON.stringify(out)).not.toContain('rerankSource');
+      });
+
+      it('com RERANK_HALF="on" no caminho fallback ($transaction + SET LOCAL), também usa LEFT JOIN e COALESCE com halfvec', async () => {
+        process.env.RERANK_HALF = 'on';
+        process.env.VECTOR_INDEX_MODE = 'binary';
+        embeddings.createEmbedding.mockResolvedValue(new Array(768).fill(0.1));
+        prisma.$queryRaw.mockResolvedValue([]);
+        prisma.$queryRawUnsafe.mockImplementation((sql: string) => {
+          if (sql.includes('ef_search_effective')) {
+            return Promise.resolve([vectorRow('V1', '40')]);
+          }
+          return Promise.resolve([
+            {
+              id: 'V-fb',
+              bookId: 1,
+              chapter: 1,
+              verse: 1,
+              translation: 'BLIVRE',
+              text: 'Texto',
+              distance: 0.05,
+            },
+          ]);
+        });
+
+        const out = (await service.hybridSearchVerses(
+          'rerank on fallback',
+        )) as any;
+
+        expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+        const fallbackSql = String(prisma.$queryRawUnsafe.mock.calls[1][0]);
+        expect(fallbackSql).toContain(
+          'LEFT JOIN "BibleVerseHalfEmbedding" h ON h.id = candidatos.id',
+        );
+        expect(fallbackSql).toContain(
+          'COALESCE(h.embedding <=> $2::halfvec(768), candidatos.embedding <=> $2::vector) AS distance',
+        );
+        expect(fallbackSql).not.toContain('ef_search_effective');
+        expect(out.vectorPath).toBe('fallback');
+        expect(out.rerankSource).toBe('half');
+      });
     });
 
     it('anexa timing por braço (vectorMs, keywordMs, fusionMs, retrieversMs) — não-enumerável', async () => {
