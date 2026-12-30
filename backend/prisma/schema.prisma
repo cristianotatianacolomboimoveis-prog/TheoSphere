@@ -263,11 +263,20 @@ model BibleVerse {
   embedding     Unsupported("vector(768)")?
 
   bookRef       Book                        @relation(fields: [bookId], references: [id])
+  halfEmbedding BibleVerseHalfEmbedding?
 
   @@unique([translation, bookId, chapter, verse])
   @@index([translation])
   @@index([bookId, chapter])
   @@index([embedding], map: "BibleVerse_embedding_hnsw_idx")
+}
+
+model BibleVerseHalfEmbedding {
+  id          String                       @id
+  translation String
+  embedding   Unsupported("halfvec(768)")
+
+  verse       BibleVerse                   @relation(fields: [id], references: [id], onDelete: Cascade)
 }
 
 model LexicalEntry {

@@ -213,11 +213,13 @@ export class SearchService {
       dbMs: number | null;
       embedCache: EmbedCacheSource | null;
       vectorPath: VectorQueryPath | null;
+      rerankSource: 'full' | 'half' | null;
     } = {
       embedMs: null,
       dbMs: null,
       embedCache: null,
       vectorPath: null,
+      rerankSource: null,
     };
     const tRetrievers = Date.now();
     const [vectorHits, keywordHits] = await Promise.all([
@@ -269,6 +271,7 @@ export class SearchService {
       ['dbMs', vectorTiming.dbMs],
       ['embedCache', vectorTiming.embedCache],
       ['vectorPath', vectorTiming.vectorPath],
+      ['rerankSource', vectorTiming.rerankSource],
       ['keywordMs', keywordMs],
       ['fusionMs', fusionMs],
       ['retrieversMs', retrieversMs],
@@ -290,6 +293,7 @@ export class SearchService {
         dbMs: vectorTiming.dbMs,
         embedCache: vectorTiming.embedCache,
         vectorPath: vectorTiming.vectorPath,
+        rerankSource: vectorTiming.rerankSource,
         keywordMs,
         fusionMs,
         retrieversMs,
@@ -439,6 +443,7 @@ export class SearchService {
       dbMs: number | null;
       embedCache: EmbedCacheSource | null;
       vectorPath: VectorQueryPath | null;
+      rerankSource: 'full' | 'half' | null;
     },
   ): Promise<VectorRow[]> {
     // Falha do provedor de embedding é FALHA do braço vetorial, não vazio.
@@ -462,11 +467,12 @@ export class SearchService {
       if (timing) {
         timing.dbMs = Date.now() - tDb;
         timing.vectorPath = 'single';
+        timing.rerankSource = 'full';
       }
       return rows;
     }
 
-    const { rows, path } = await this.binaryVectorSearch(
+    const { rows, path, rerankSource } = await this.binaryVectorSearch(
       literal,
       poolSize,
       translation,
@@ -474,6 +480,7 @@ export class SearchService {
     if (timing) {
       timing.dbMs = Date.now() - tDb;
       timing.vectorPath = path;
+      timing.rerankSource = rerankSource;
     }
     return rows;
   }
@@ -482,15 +489,40 @@ export class SearchService {
     literal: string,
     poolSize: number,
     translation?: string,
-  ): Promise<{ rows: VectorRow[]; path: VectorQueryPath }> {
+  ): Promise<{
+    rows: VectorRow[];
+    path: VectorQueryPath;
+    rerankSource: 'full' | 'half';
+  }> {
     const pEnv = parseInt(process.env.VECTOR_RERANK_CANDIDATES || '200', 10);
     const baseP = Number.isFinite(pEnv) && pEnv > 0 ? pEnv : 200;
     // Se P for menor que o poolSize pedido, usa o maior dos dois para evitar truncamento
     const P = Math.max(baseP, poolSize);
     const efSearch = computeEfSearch(P, process.env.HNSW_EF_SEARCH);
     const transParam = translation ?? null;
+    // Só ativa reordenação por halfvec quando RERANK_HALF === 'on' (qualquer outro valor mantém 'full').
+    const useHalfRerank = process.env.RERANK_HALF === 'on';
+    const rerankSource: 'full' | 'half' = useHalfRerank ? 'half' : 'full';
 
-    const singleSql = `
+    const singleSql = useHalfRerank
+      ? `
+        WITH candidatos AS (
+          SELECT id, "bookId", chapter, verse, translation, text, embedding
+          FROM "BibleVerse"
+          WHERE embedding IS NOT NULL
+            AND ($1::text IS NULL OR translation = $1)
+          ORDER BY binary_quantize(embedding)::bit(768) <~> binary_quantize($2::vector)::bit(768)
+          LIMIT $3
+        )
+        SELECT candidatos.id, candidatos."bookId", candidatos.chapter, candidatos.verse, candidatos.translation, candidatos.text,
+               COALESCE(h.embedding <=> $2::halfvec(768), candidatos.embedding <=> $2::vector) AS distance,
+               current_setting('hnsw.ef_search', true) AS ef_search_effective
+        FROM candidatos
+        LEFT JOIN "BibleVerseHalfEmbedding" h ON h.id = candidatos.id
+        ORDER BY distance
+        LIMIT $4;
+      `
+      : `
         WITH candidatos AS (
           SELECT id, "bookId", chapter, verse, translation, text, embedding
           FROM "BibleVerse"
@@ -507,7 +539,24 @@ export class SearchService {
         LIMIT $4;
       `;
 
-    const fallbackSql = `
+    const fallbackSql = useHalfRerank
+      ? `
+            WITH candidatos AS (
+              SELECT id, "bookId", chapter, verse, translation, text, embedding
+              FROM "BibleVerse"
+              WHERE embedding IS NOT NULL
+                AND ($1::text IS NULL OR translation = $1)
+              ORDER BY binary_quantize(embedding)::bit(768) <~> binary_quantize($2::vector)::bit(768)
+              LIMIT $3
+            )
+            SELECT candidatos.id, candidatos."bookId", candidatos.chapter, candidatos.verse, candidatos.translation, candidatos.text,
+                   COALESCE(h.embedding <=> $2::halfvec(768), candidatos.embedding <=> $2::vector) AS distance
+            FROM candidatos
+            LEFT JOIN "BibleVerseHalfEmbedding" h ON h.id = candidatos.id
+            ORDER BY distance
+            LIMIT $4;
+          `
+      : `
             WITH candidatos AS (
               SELECT id, "bookId", chapter, verse, translation, text, embedding
               FROM "BibleVerse"
@@ -523,7 +572,7 @@ export class SearchService {
             LIMIT $4;
           `;
 
-    return this.binaryExecutor.execute({
+    const result = await this.binaryExecutor.execute({
       efSearch,
       envEfSearch: process.env.HNSW_EF_SEARCH,
       runSingle: () =>
@@ -548,6 +597,8 @@ export class SearchService {
           { timeout: 15000, maxWait: 5000 },
         ),
     });
+
+    return { ...result, rerankSource };
   }
 
   private async fullVectorSearch(

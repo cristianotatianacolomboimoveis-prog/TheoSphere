@@ -45,6 +45,7 @@ export class SearchController {
       dbMs?: number | null;
       embedCache?: string | null;
       vectorPath?: string | null;
+      rerankSource?: string | null;
       keywordMs?: number;
       fusionMs?: number;
       retrieversMs?: number;
@@ -61,6 +62,7 @@ export class SearchController {
           dbMs: d.dbMs ?? null,
           embedCache: d.embedCache ?? null,
           vectorPath: d.vectorPath ?? null,
+          rerankSource: d.rerankSource ?? null,
           keywordMs: d.keywordMs ?? null,
           fusionMs: d.fusionMs ?? null,
           retrieversMs: d.retrieversMs ?? null,
