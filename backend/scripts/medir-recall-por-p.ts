@@ -59,7 +59,8 @@ const EN_QUERIES = [
 
 const BASELINE_74 = {
   BLIVRE: { r10: 97.3, r20: 95.7 },
-  KJV: { r10: 94.0, r20: 90.0 },
+  // referência remedida em 2026-12-29 (KJV completa desde a Etapa 10, vetores refeitos sem números de Strong, Jó 19–42 inserido); a Etapa 7.4 (94,0/90,0) usava outro conjunto de versículos
+  KJV: { r10: 98.7, r20: 98.0 },
 } as const;
 
 const PROD_SQL = `
@@ -191,6 +192,7 @@ async function main() {
     recall10: number;
     recall20: number;
     medianExecMs: number;
+    meanExecMs: number;
     explainExecMs: number;
     hit: number;
     read: number;
@@ -240,6 +242,16 @@ async function main() {
       // Libera corpus da RAM antes de rodar as consultas no banco
       corpus.length = 0;
 
+      // Aquecimento: roda cada consulta uma vez sem medir tempo para evitar cache frio só em P=200
+      for (const item of prepared) {
+        await client.query<{ id: string }>(PROD_SQL, [
+          translation,
+          item.qLiteral,
+          P_VALUES[0],
+          20,
+        ]);
+      }
+
       for (const p of P_VALUES) {
         const r10List: number[] = [];
         const r20List: number[] = [];
@@ -279,12 +291,17 @@ async function main() {
           Math.round(
             (r20List.reduce((a, b) => a + b, 0) / r20List.length) * 1000,
           ) / 10;
+        const meanExecMs =
+          Math.round(
+            (execList.reduce((a, b) => a + b, 0) / execList.length) * 10,
+          ) / 10;
         const row = {
           p,
           translation,
           recall10,
           recall20,
           medianExecMs: Math.round(median(execList) * 10) / 10,
+          meanExecMs,
           explainExecMs: Math.round(root['Execution Time'] * 10) / 10,
           hit: root.Plan['Shared Hit Blocks'] ?? 0,
           read: root.Plan['Shared Read Blocks'] ?? 0,
